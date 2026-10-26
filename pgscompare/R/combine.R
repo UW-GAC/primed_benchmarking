@@ -15,6 +15,18 @@
 #' @param covariates covariate column names in the phenotype file.
 #' @param binary_traits,continuous_traits named character vectors:
 #'   output name -> phenotype column, e.g. `c(t2d = "t2d_status")`.
+#' @param recode optional named list recoding non-numeric columns to numbers
+#'   before the analysis, e.g. `list(reported_sex = c(Female = 1, Male = 0))`.
+#'   Names are columns of the phenotype file; each value is a named vector
+#'   mapping the file's values to numbers. Values not in the mapping become NA
+#'   (with a warning saying how many), so those people are dropped.
+#' @param auto_recode_binary_covariates if TRUE (default), any covariate that is
+#'   still text/factor after `recode` and has exactly two distinct values is
+#'   converted to 0/1 automatically (alphabetically first value = 0; the mapping
+#'   is printed). For a covariate this only flips the sign of its coefficient,
+#'   so the metrics are unaffected. Never applied to outcomes, and covariates
+#'   with more than two values still stop with an error (use `recode`, or
+#'   make dummy columns).
 #' @param prevalence named numeric vector (names match `binary_traits`) of
 #'   population prevalence, used for liability-scale R2.
 #' @param pheno_id_col ID column in the phenotype file.
@@ -44,15 +56,16 @@
 run_combine_and_compare <- function(
     cohort_name, pheno_path, covariates,
     binary_traits = NULL, continuous_traits = NULL, prevalence = NULL,
+    recode = NULL, auto_recode_binary_covariates = TRUE,
     pheno_id_col = "IID",
     table_name = "pgs_individual_file",
-    pgs_id_col = "pgs_id", file_path_col = "sscore_path",
+    pgs_id_col = "pgs_model_id", file_path_col = "file_path",
     sscore_id_col = "IID", score_col_suffix = "_AVG",
     ancestry_adjusted_col = "ancestry_adjusted",
     sampleset_col = "sampleset", keep_samplesets = NULL,
     exclude_file_ids = NULL, exclude_pgs_ids = NULL,
     reuse_combined_scores = TRUE, subset_ids_path = NULL,
-    chunk_size = 50, skip_existing = TRUE, n_boot = 1000, n_cores = 4,
+    chunk_size = 50, skip_existing = TRUE, n_boot = 400, n_cores = 4,
     n_sample_individuals = 6, sample_seed = 42,
     local_dir = "pgs_sscore_files", out_dir = "pgs_comparison_results",
     bucket_dir = default_bucket_dir(), pgs_table = NULL) {
@@ -140,7 +153,8 @@ run_combine_and_compare <- function(
     pgs_cols   = setdiff(names(pgs_wide), "IID"),
     covariates = covariates,
     dep_cols   = c(binary_traits, continuous_traits),
-    binary_dep_cols = binary_traits)
+    binary_dep_cols = binary_traits,
+    recode = recode, auto_binary = auto_recode_binary_covariates)
 
   ## ---- run pgsmetrics ----
   ctx <- list(analysis_df = analysis_df, covariates = covariates, n_boot = n_boot,
@@ -512,9 +526,51 @@ attach_pgsmetrics_deps <- function() {
 # "Not compatible with requested type: [type=character; target=double]" -
 # inside the workers, so it surfaces as a vague parallel-bootstrap error.
 # Check up front and say exactly which column is the problem.
-check_analysis_types <- function(df, pgs_cols, covariates, dep_cols, binary_dep_cols = NULL) {
+check_analysis_types <- function(df, pgs_cols, covariates, dep_cols, binary_dep_cols = NULL,
+                                 recode = NULL, auto_binary = TRUE) {
   df <- copy(df)
   is_num <- function(x) is.numeric(x) || is.logical(x)
+
+  # blank text cells are missing values, not a category (fread keeps "" in text columns)
+  for (col in intersect(unique(c(covariates, dep_cols, names(recode))), names(df))) {
+    if (is.character(df[[col]])) {
+      x <- df[[col]]; x[!is.na(x) & trimws(x) == ""] <- NA_character_
+      set(df, j = col, value = x)
+    }
+  }
+
+  # explicit recoding supplied by the user, e.g. list(sex = c(Female = 1, Male = 0))
+  for (col in names(recode)) {
+    if (!(col %in% names(df))) {
+      stop(sprintf("recode: column '%s' not found. Columns present: %s", col, paste(names(df), collapse = ", ")))
+    }
+    map <- recode[[col]]
+    if (is.null(names(map)) || anyNA(names(map))) stop(sprintf("recode: the mapping for '%s' must be a named vector, e.g. c(Female = 1, Male = 0).", col))
+    x <- as.character(df[[col]])
+    new <- as.numeric(unname(map[x]))
+    unmapped <- !is.na(x) & is.na(new)
+    if (any(unmapped)) {
+      warning(sprintf("recode: %d value(s) of '%s' are not in the mapping and became NA (e.g. %s). Those people will be dropped.",
+                      sum(unmapped), col, paste(shQuote(utils::head(unique(x[unmapped]), 5)), collapse = ", ")),
+              call. = FALSE)
+    }
+    cat(sprintf("Recoded '%s': %s\n", col, paste(sprintf("%s -> %s", names(map), map), collapse = ", ")))
+    set(df, j = col, value = new)
+  }
+
+  # remaining two-level text/factor covariates -> 0/1 (sign-only change for a covariate)
+  if (isTRUE(auto_binary)) {
+    for (col in setdiff(covariates, dep_cols)) {
+      x <- df[[col]]
+      if (is.character(x) || is.factor(x)) {
+        lv <- sort(unique(as.character(x[!is.na(x)])))
+        if (length(lv) == 2) {
+          set(df, j = col, value = as.numeric(as.character(x) == lv[2]) + ifelse(is.na(x), NA_real_, 0))
+          cat(sprintf("Auto-recoded covariate '%s': %s -> 0, %s -> 1\n", col, lv[1], lv[2]))
+        }
+      }
+    }
+  }
 
   # score columns: coerce character -> numeric (e.g. "NA"/"nan" text), reporting NAs created
   for (col in pgs_cols) {
@@ -539,7 +595,8 @@ check_analysis_types <- function(df, pgs_cols, covariates, dep_cols, binary_dep_
   if (length(bad) > 0) {
     stop("These covariate/outcome columns are not numeric, which pgsmetrics requires:\n",
          paste(bad, collapse = "\n"),
-         "\nRecode them as numbers in the phenotype file (e.g. sex 0/1, binary outcomes 0/1) and rerun.",
+         "\nFix with `recode = list(<column> = c(<value> = <number>, ...))`, e.g. recode = list(sex = c(Female = 1, Male = 0)); ",
+         "covariates with more than two values need dummy columns; outcomes must be coded 0/1.",
          call. = FALSE)
   }
 
