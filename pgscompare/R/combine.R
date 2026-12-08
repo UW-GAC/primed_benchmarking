@@ -27,6 +27,11 @@
 #'   so the metrics are unaffected. Never applied to outcomes, and covariates
 #'   with more than two values still stop with an error (use `recode`, or
 #'   make dummy columns).
+#' @param standardize_scores if TRUE (default), each score is z-standardised
+#'   (mean 0, SD 1, over the people in the chunk) before being passed to
+#'   `pgsmetrics`. AUC, R2, AIC, Brier and the per-SD odds ratio are all
+#'   unchanged by this; it protects against numerical failures from raw scores
+#'   on a tiny or huge scale (adjusted scores are already ~z-scores).
 #' @param prevalence named numeric vector (names match `binary_traits`) of
 #'   population prevalence, used for liability-scale R2.
 #' @param pheno_id_col ID column in the phenotype file.
@@ -56,7 +61,7 @@
 run_combine_and_compare <- function(
     cohort_name, pheno_path, covariates,
     binary_traits = NULL, continuous_traits = NULL, prevalence = NULL,
-    recode = NULL, auto_recode_binary_covariates = TRUE,
+    recode = NULL, auto_recode_binary_covariates = TRUE, standardize_scores = TRUE,
     pheno_id_col = "IID",
     table_name = "pgs_individual_file",
     pgs_id_col = "pgs_id", file_path_col = "sscore_path",
@@ -159,7 +164,8 @@ run_combine_and_compare <- function(
     recode = recode, auto_binary = auto_recode_binary_covariates)
 
   ## ---- run pgsmetrics ----
-  ctx <- list(state = list2env(list(n_cores = n_cores)),  # lowered in place if workers fail
+  ctx <- list(standardize_scores = standardize_scores,
+              state = list2env(list(n_cores = n_cores, excluded = NULL)),  # lowered in place if workers fail
               analysis_df = analysis_df, covariates = covariates, n_boot = n_boot,
               n_cores = n_cores, skip_existing = skip_existing, out_dir = out_dir,
               out_suffix = out_suffix, chunk_size = chunk_size,
@@ -200,6 +206,15 @@ run_combine_and_compare <- function(
 
   ## ---- write outputs ----
   files <- c(combined_path, meta_path)
+  if (!is.null(ctx$state$excluded) && nrow(ctx$state$excluded) > 0) {
+    ex <- unique(ctx$state$excluded)
+    for (tn in unique(ex$trait)) {
+      f <- file.path(out_dir, sprintf("%s_%s_excluded_pgs.csv", prefix, tn))
+      fwrite(ex[ex$trait == tn], f); files <- c(files, f)
+      cat(sprintf("NOTE: %d score(s) could not be evaluated for '%s' and are missing from the results - see %s\n",
+                  sum(ex$trait == tn), tn, f))
+    }
+  }
   all_traits <- c(binary_traits, continuous_traits)
   for (trait_name in names(all_traits)) {
     w <- widen_metrics(results[[trait_name]][["all"]])
@@ -402,6 +417,7 @@ run_one_chunk <- function(ctx, trait_name, group_name, chunk_idx, n_chunks, chun
       cat(sprintf("  %s chunk %d/%d: found existing result at %s, skipping\n",
                   group_name, chunk_idx, n_chunks, out_rds))
     }
+    if (!is.null(cached$excluded_pgs)) ctx$state$excluded <- rbind(ctx$state$excluded, cached$excluded_pgs)
     return(list(metrics = cached$metrics, predictions = cached$or_predictions))
   }
 
@@ -411,6 +427,34 @@ run_one_chunk <- function(ctx, trait_name, group_name, chunk_idx, n_chunks, chun
                 group_name, chunk_idx, n_chunks, sum(!complete), nrow(df)))
   }
   chunk_df <- df[which(complete)]
+
+  # A score column with no variation (e.g. a PGS with no matched variants -> all
+  # zeros) or with non-finite values makes the bootstrap models fail inside the
+  # workers. Leave such scores out of the chunk, say so, and record them.
+  bad <- vapply(chunk_pgs, function(p) {
+    x <- chunk_df[[p]]
+    !all(is.finite(x)) || !is.finite(stats::sd(x)) || stats::sd(x) <= 1e-10 * max(abs(x))  # relative: tiny-scale scores are fine
+  }, logical(1))
+  excluded_here <- NULL
+  if (any(bad)) {
+    reason <- vapply(chunk_pgs[bad], function(p) {
+      x <- chunk_df[[p]]
+      if (!all(is.finite(x))) "non-finite values" else "no variation (constant score)"
+    }, character(1))
+    excluded_here <- data.table(trait = trait_name, group = group_name, pgs = chunk_pgs[bad], reason = unname(reason))
+    cat(sprintf("  %s chunk %d/%d: leaving out %d score(s) that cannot be evaluated: %s\n",
+                group_name, chunk_idx, n_chunks, sum(bad),
+                paste(sprintf("%s (%s)", chunk_pgs[bad], reason), collapse = "; ")))
+    ctx$state$excluded <- rbind(ctx$state$excluded, excluded_here)
+    chunk_pgs <- chunk_pgs[!bad]
+    if (length(chunk_pgs) == 0) {
+      saveRDS(list(metrics = data.table(), or_predictions = NULL, excluded_pgs = excluded_here), out_rds)
+      return(list(metrics = data.table(), predictions = NULL))
+    }
+  }
+  if (isTRUE(ctx$standardize_scores)) {
+    for (p in chunk_pgs) set(chunk_df, j = p, value = as.numeric(scale(chunk_df[[p]])))
+  }
   cat(sprintf("  %s chunk %d/%d (%d PGS, n=%d) starting at %s\n", group_name, chunk_idx, n_chunks,
               length(chunk_pgs), nrow(chunk_df), format(Sys.time())))
 
@@ -432,7 +476,7 @@ run_one_chunk <- function(ctx, trait_name, group_name, chunk_idx, n_chunks, chun
     nc <- core_levels[k]
     res <- tryCatch(
       withCallingHandlers(
-        call_pgsmetrics(nc),
+        if (k > 1) suppressMessages(call_pgsmetrics(nc)) else call_pgsmetrics(nc),
         warning = function(w) {
           if (nc > 1 && grepl("encountered errors in user code", conditionMessage(w), fixed = TRUE)) {
             stop(structure(class = c("pgsm_worker_failure", "error", "condition"),
@@ -457,6 +501,7 @@ run_one_chunk <- function(ctx, trait_name, group_name, chunk_idx, n_chunks, chun
     or_predictions <- or_result$predictions
   }
   res$or_predictions <- or_predictions
+  res$excluded_pgs <- excluded_here
 
   saveRDS(res, out_rds)  # checkpoint so a later OOM crash doesn't lose this chunk
   cat(sprintf("  %s chunk %d/%d: done at %s, saved to %s\n",
