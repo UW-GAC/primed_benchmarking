@@ -59,13 +59,13 @@ run_combine_and_compare <- function(
     recode = NULL, auto_recode_binary_covariates = TRUE,
     pheno_id_col = "IID",
     table_name = "pgs_individual_file",
-    pgs_id_col = "pgs_model_id", file_path_col = "file_path",
+    pgs_id_col = "pgs_id", file_path_col = "sscore_path",
     sscore_id_col = "IID", score_col_suffix = "_AVG",
     ancestry_adjusted_col = "ancestry_adjusted",
     sampleset_col = "sampleset", keep_samplesets = NULL,
     exclude_file_ids = NULL, exclude_pgs_ids = NULL,
     reuse_combined_scores = TRUE, subset_ids_path = NULL,
-    chunk_size = 50, skip_existing = TRUE, n_boot = 400, n_cores = 4,
+    chunk_size = 50, skip_existing = TRUE, n_boot = 1000, n_cores = 4,
     n_sample_individuals = 6, sample_seed = 42,
     local_dir = "pgs_sscore_files", out_dir = "pgs_comparison_results",
     bucket_dir = default_bucket_dir(), pgs_table = NULL) {
@@ -101,7 +101,7 @@ run_combine_and_compare <- function(
   if (reuse_combined_scores && file.exists(combined_path) && file.exists(meta_path)) {
     cat(sprintf("Found existing combined scores at %s - loading instead of re-combining %d score files. Use reuse_combined_scores = FALSE to force.\n",
                 combined_path, nrow(pgs_table)))
-    pgs_wide <- fread(combined_path)
+    pgs_wide <- fread_ids(combined_path, "IID")
     pgs_meta <- fread(meta_path)
   } else {
     comb <- combine_score_files(pgs_table, pgs_id_col, file_path_col, sscore_id_col,
@@ -116,12 +116,14 @@ run_combine_and_compare <- function(
               sum(!pgs_meta$ancestry_adjusted), nrow(pgs_wide)))
 
   ## ---- phenotypes ----
-  pheno <- fread(localize_file(pheno_path, local_dir))
+  pheno <- fread_ids(localize_file(pheno_path, local_dir), pheno_id_col)
   if (!(pheno_id_col %in% names(pheno))) {
     stop(sprintf("ID column '%s' not found in phenotype file. Columns present: %s",
                  pheno_id_col, paste(names(pheno), collapse = ", ")))
   }
   setnames(pheno, pheno_id_col, "IID")
+  pgs_wide[, IID := as.character(IID)]
+  pheno[, IID := as.character(IID)]
   analysis_df <- merge(pgs_wide, pheno, by = "IID")
   cat(sprintf("Merged analysis dataset: %d individuals with both scores and phenotypes\n",
               nrow(analysis_df)))
@@ -134,7 +136,7 @@ run_combine_and_compare <- function(
   if (!is.null(subset_ids_path)) {
     local_subset <- localize_file(subset_ids_path, local_dir)
     first_line <- readLines(local_subset, n = 1)
-    subset_ids <- if (grepl(",|\t", first_line)) fread(local_subset)[[1]] else readLines(local_subset)
+    subset_ids <- if (grepl(",|\t", first_line)) fread(local_subset, colClasses = "character")[[1]] else readLines(local_subset)
     subset_ids <- as.character(subset_ids)
     n_before   <- nrow(analysis_df)
     n_not_found <- length(subset_ids) - sum(analysis_df$IID %in% subset_ids)
@@ -157,7 +159,8 @@ run_combine_and_compare <- function(
     recode = recode, auto_binary = auto_recode_binary_covariates)
 
   ## ---- run pgsmetrics ----
-  ctx <- list(analysis_df = analysis_df, covariates = covariates, n_boot = n_boot,
+  ctx <- list(state = list2env(list(n_cores = n_cores)),  # lowered in place if workers fail
+              analysis_df = analysis_df, covariates = covariates, n_boot = n_boot,
               n_cores = n_cores, skip_existing = skip_existing, out_dir = out_dir,
               out_suffix = out_suffix, chunk_size = chunk_size,
               pgs_groups = {
@@ -290,7 +293,7 @@ prepare_pgs_table <- function(pgs_table, table_name, pgs_id_col, file_path_col,
 
 # RAW files: "#IID", ..., "<PGS_ID>_AVG". ADJUSTED files: "IID" + bare "<PGS_ID>".
 read_one_score_file <- function(path, pgs_name, id_col, score_col_suffix, is_adjusted) {
-  dt <- fread(path)
+  dt <- fread_ids(path, id_col)
   names(dt) <- sub("^#", "", names(dt))
   score_col <- if (is_adjusted) pgs_name else paste0(pgs_name, score_col_suffix)
   for (col in c(id_col, score_col)) {
@@ -412,29 +415,40 @@ run_one_chunk <- function(ctx, trait_name, group_name, chunk_idx, n_chunks, chun
               length(chunk_pgs), nrow(chunk_df), format(Sys.time())))
 
   attach_pgsmetrics_deps()
-  call_pgsmetrics <- function(pgs, n_boot, n_cores) {
-    pgsmetrics::pgsmetrics(chunk_df, pgs = pgs, dep = dep_col, covars = ctx$covariates,
-                           K = if (is_binary) K else NULL, n_boot = n_boot, n_cores = n_cores)
+  call_pgsmetrics <- function(n_cores) {
+    pgsmetrics::pgsmetrics(chunk_df, pgs = chunk_pgs, dep = dep_col, covars = ctx$covariates,
+                           K = if (is_binary) K else NULL, n_boot = ctx$n_boot, n_cores = n_cores)
   }
-  # mclapply workers run silently, so a failure inside them only shows up as
-  # "all scheduled cores encountered errors in user code". Catch that warning and
-  # re-run a tiny serial job (n_cores = 1) so the REAL error message is shown.
-  res <- withCallingHandlers(
-    call_pgsmetrics(chunk_pgs, ctx$n_boot, ctx$n_cores),
-    warning = function(w) {
-      if (grepl("encountered errors in user code", conditionMessage(w), fixed = TRUE)) {
-        cat("\n*** pgsmetrics bootstrap workers failed; re-running 2 PGS serially to find the real error ***\n")
-        err <- tryCatch({ call_pgsmetrics(chunk_pgs[seq_len(min(2, length(chunk_pgs)))], 2, 1); NULL },
-                        error = function(e) e)
-        if (!is.null(err)) {
-          stop("pgsmetrics failed for ", trait_name, " (", group_name, " chunk ", chunk_idx,
-               "). Underlying error: ", conditionMessage(err), call. = FALSE)
-        }
-        stop("pgsmetrics bootstrap workers failed in parallel but a small serial run succeeded - ",
-             "most likely out of memory in the forked workers. Lower n_cores (try 1-2) and/or ",
-             "chunk_size, then rerun (finished chunks are cached).", call. = FALSE)
-      }
-    })
+  # pgsmetrics bootstraps in forked workers (parallel::mclapply, silent). When a
+  # worker dies - typically out of memory, or forking inside a Jupyter kernel -
+  # all you get is the warning "all scheduled cores encountered errors in user
+  # code". Turn that warning into a catchable condition and retry the chunk with
+  # fewer cores (halving down to 1). A 1-core run is not forked, so if it still
+  # fails you see the REAL error.
+  core_levels <- as.integer(max(1, ctx$state$n_cores))
+  while (tail(core_levels, 1) > 1) core_levels <- c(core_levels, max(1L, tail(core_levels, 1) %/% 2L))
+  res <- NULL
+  for (k in seq_along(core_levels)) {
+    nc <- core_levels[k]
+    res <- tryCatch(
+      withCallingHandlers(
+        call_pgsmetrics(nc),
+        warning = function(w) {
+          if (nc > 1 && grepl("encountered errors in user code", conditionMessage(w), fixed = TRUE)) {
+            stop(structure(class = c("pgsm_worker_failure", "error", "condition"),
+                           list(message = conditionMessage(w), call = NULL)))
+          }
+        }),
+      pgsm_worker_failure = function(e) e)
+    if (!inherits(res, "pgsm_worker_failure")) break
+    cat(sprintf("\n  %s chunk %d/%d: bootstrap workers failed with n_cores = %d; retrying with n_cores = %d ...\n",
+                group_name, chunk_idx, n_chunks, nc, core_levels[k + 1]))
+    rm(res); gc(full = TRUE, verbose = FALSE)
+  }
+  if (nc < ctx$state$n_cores) ctx$state$n_cores <- nc   # later chunks start from the level that worked
+  if (nc < ctx$n_cores) {
+    cat(sprintf("  NOTE: this chunk only worked with n_cores = %d. Use a lower n_cores (and/or smaller chunk_size) for the rest of the run to avoid repeated retries; if you are in a Jupyter kernel, forked workers are fragile there - restart the kernel if you see odd output errors (finished chunks are cached).\n", nc))
+  }
 
   or_predictions <- NULL
   if (is_binary) {

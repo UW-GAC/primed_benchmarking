@@ -200,3 +200,15 @@ detect_traits <- function(results_dir, cohort_name, tag = NULL) {
   }
   traits[file.exists(file.path(results_dir, sprintf("%s_%s_pgsmetrics.csv", prefix, traits)))]
 }
+
+# fread() that always reads the given ID column(s) as character. Without this a
+# numeric-looking ID (e.g. 100027) is read as integer/integer64, which later
+# fails to join against the character IDs from the other file, and IDs with
+# leading zeros lose them. Columns not present in the file are ignored; a
+# leading "#" (plink2's "#IID") is handled.
+fread_ids <- function(path, id_cols = "IID", ...) {
+  hdr <- names(fread(path, nrows = 0))
+  ids <- hdr[sub("^#", "", hdr) %in% sub("^#", "", id_cols)]
+  if (length(ids) == 0) return(fread(path, ...))
+  fread(path, colClasses = list(character = ids), ...)
+}
