@@ -13,6 +13,8 @@ run_combine_and_compare(
   pheno_id_col  = "IID",
   covariates    = c("age", "sex", paste0("PC", 1:5)),
   binary_traits = c(t2d = "t2d_status"),          # output name = phenotype column
+  # text covariates: a 2-level column (e.g. sex) is auto-recoded to 0/1; to choose the coding yourself:
+  # recode = list(reported_sex = c(Female = 1, Male = 0)),
   prevalence    = c(t2d = 0.10),
   # table cleanup (all optional)
   keep_samplesets = COHORT, sampleset_col = "sampleset",
@@ -21,7 +23,7 @@ run_combine_and_compare(
 )
 
 # --- same cohort restricted to a subset of people ---
-# Output is named ARIC_k1k4_t2d_pgsmetrics.csv (tag = file name without extension).
+# Output is named ARIC_k1k4_t2d_pgsmetrics.csv (you choose the tag via subset_tag).
 run_combine_and_compute_subset <- function() {
   run_combine_and_compare(
     cohort_name   = COHORT,
@@ -29,7 +31,8 @@ run_combine_and_compute_subset <- function() {
     covariates    = c("age", "sex", paste0("PC", 1:5)),
     binary_traits = c(t2d = "t2d_status"), prevalence = c(t2d = 0.10),
     keep_samplesets = COHORT, exclude_pgs_ids = "PGS002239_Top500",
-    subset_ids_path = file.path(BUCKET, "subsets/k1k4.txt")
+    subset_ids_path = file.path(BUCKET, "subsets/k1k4.txt"),
+    subset_tag = "k1k4"
   )
 }
 # run_combine_and_compute_subset()   # uncomment to run

@@ -44,7 +44,11 @@
 #' @param exclude_pgs_ids PGS ids to skip entirely (both adjusted and raw).
 #' @param reuse_combined_scores reuse cached combined score/metadata CSVs.
 #' @param subset_ids_path file of IIDs to restrict to (one per line, or CSV/TSV
-#'   whose first column is IID). The file's basename becomes the `subset_tag`.
+#'   whose first column is IID).
+#' @param subset_tag short label for the subset, e.g. `"k1k4"`; it becomes part
+#'   of every output name (`<cohort>_<subset_tag>_<trait>_...`). Required
+#'   whenever `subset_ids_path` is given (so a subset run can never overwrite or
+#'   reuse the full-cohort results); ignored otherwise.
 #' @param chunk_size max PGS per pgsmetrics call.
 #' @param skip_existing reuse per-chunk `.rds` results if present.
 #' @param n_boot,n_cores bootstrap replicates / cores for pgsmetrics.
@@ -69,7 +73,7 @@ run_combine_and_compare <- function(
     ancestry_adjusted_col = "ancestry_adjusted",
     sampleset_col = "sampleset", keep_samplesets = NULL,
     exclude_file_ids = NULL, exclude_pgs_ids = NULL,
-    reuse_combined_scores = TRUE, subset_ids_path = NULL,
+    reuse_combined_scores = TRUE, subset_ids_path = NULL, subset_tag = NULL,
     chunk_size = 50, skip_existing = TRUE, n_boot = 1000, n_cores = 4,
     n_sample_individuals = 6, sample_seed = 42,
     local_dir = "pgs_sscore_files", out_dir = "pgs_comparison_results",
@@ -85,7 +89,11 @@ run_combine_and_compare <- function(
   dir.create(local_dir, showWarnings = FALSE, recursive = TRUE)
   dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 
-  subset_tag <- subset_tag_from_path(subset_ids_path)
+  if (!is.null(subset_ids_path) && (is.null(subset_tag) || !nzchar(subset_tag))) {
+    stop("`subset_ids_path` is set, so also give a short `subset_tag` (e.g. subset_tag = \"k1k4\"). ",
+         "It names the subset's output files and keeps them separate from the full-cohort results.")
+  }
+  if (is.null(subset_ids_path)) subset_tag <- NULL
   prefix     <- name_prefix(cohort_name, subset_tag)
   out_suffix <- if (is.null(subset_tag)) "" else paste0("_", subset_tag)
 

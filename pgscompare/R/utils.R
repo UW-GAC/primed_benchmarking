@@ -24,10 +24,6 @@ name_prefix <- function(cohort_name, subset_tag = NULL) {
   if (is.null(subset_tag)) cohort_name else sprintf("%s_%s", cohort_name, subset_tag)
 }
 
-subset_tag_from_path <- function(subset_ids_path) {
-  if (is.null(subset_ids_path)) NULL else tools::file_path_sans_ext(basename(subset_ids_path))
-}
-
 # Copy a gs:// file to local_dir (no-op for local paths / already downloaded).
 localize_file <- function(gs_path, local_dir) {
   if (!startsWith(gs_path, "gs://")) return(gs_path)
